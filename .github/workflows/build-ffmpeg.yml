@@ -1,0 +1,103 @@
+name: Build Pinned FFmpeg WASM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-single-thread:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Retrieve pinned upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          commit=$(tr -d '\r\n' < upstream-commit.txt)
+
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+
+          git init upstream
+
+          git -C upstream remote add origin \
+            https://github.com/ffmpegwasm/ffmpeg.wasm.git
+
+          git -C upstream fetch --depth=1 origin "$commit"
+
+          git -C upstream checkout --detach FETCH_HEAD
+
+          test "$(git -C upstream rev-parse HEAD)" = "$commit"
+
+          cp Dockerfile.pinned upstream/Dockerfile
+
+      - name: Pin Emscripten build image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull --platform linux/amd64 \
+            emscripten/emsdk:3.1.40
+
+          image=$(docker image inspect \
+            --format '{{index .RepoDigests 0}}' \
+            emscripten/emsdk:3.1.40)
+
+          test -n "$image"
+
+          sed -i \
+            "s|FROM emscripten/emsdk:3.1.40 AS emsdk-base|FROM $image AS emsdk-base|" \
+            upstream/Dockerfile
+
+          grep -F "FROM $image AS emsdk-base" \
+            upstream/Dockerfile
+
+      - name: Build single-thread engine
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --progress plain \
+            --build-arg FFMPEG_ST=yes \
+            --build-arg EXTRA_CFLAGS="-O3 -msimd128" \
+            --output "type=local,dest=$GITHUB_WORKSPACE/output" \
+            .
+
+      - name: Verify and record build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s output/dist/esm/ffmpeg-core.wasm
+          test -s output/dist/esm/ffmpeg-core.js
+
+          cp upstream/Dockerfile output/Dockerfile.used
+          cp source-lock.csv output/
+          cp upstream-commit.txt output/
+
+          cd output
+
+          find dist -type f -print0 |
+            sort -z |
+            xargs -0 sha256sum > SHA256SUMS.txt
+
+          cat SHA256SUMS.txt
+
+          echo "BUILD VERIFIED"
+
+      - name: Upload build candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-wasm-pinned-single-thread
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
